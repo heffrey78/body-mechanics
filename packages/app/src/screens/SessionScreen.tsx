@@ -79,10 +79,10 @@ export function SessionScreen({ suggestPanel, onSuggest, log, session, plan, dem
   const [showing, setShowing] = useState(false);
   /** The written instructions (#97): once opened they stay open from one exercise to the next. */
   const [how, setHow] = useState(false);
-  /** Asking what the exercise bothered (#99). */
-  const [asking, setAsking] = useState(false);
+  /** The exercise whose set the rest follows (#119): rated on the rest card, even once the plan has moved on. */
+  const [restFor, setRestFor] = useState<string | null>(null);
   const modelOf = useMemo(() => propModels(custom), [custom]);
-  useEffect(() => { setModifying(false); setRemoving(false); setShowing(false); setAsking(false); }, [currentId]);
+  useEffect(() => { setModifying(false); setRemoving(false); setShowing(false); }, [currentId]);
   // The current exercise in the middle of the screen whenever it changes (#44).
   const middle = useRef<HTMLDivElement>(null);
   useEffect(() => { middle.current?.scrollIntoView({ block: "center", behavior: "smooth" }); }, [current?.id]);
@@ -145,6 +145,7 @@ export function SessionScreen({ suggestPanel, onSuggest, log, session, plan, dem
     else await log.logSet(current.id, { [f]: amount, ...loadKg });
     onPending({ entryId: current.id, amount: p.amount, ...(p.loadKg !== undefined ? { loadKg: p.loadKg } : {}) });
     const step = stepOf(current);
+    setRestFor(current.id);
     await startRest(step?.item.restSeconds ?? REST_SECONDS);
     // The planned sets are done: on to the next planned exercise (#36).
     if (step && step.done + 1 >= step.item.sets) await advance(step.item.id);
@@ -233,6 +234,7 @@ export function SessionScreen({ suggestPanel, onSuggest, log, session, plan, dem
       });
     }
   }
+  const rested = rest && restFor ? entries.find((e) => e.id === restFor) : undefined;
   const currentStep = stepOf(current);
   const skipCurrent = currentStep && !currentStep.complete && !skipped.has(currentStep.item.id) ? () => {
     const next = new Set(skipped).add(currentStep.item.id);
@@ -259,6 +261,10 @@ export function SessionScreen({ suggestPanel, onSuggest, log, session, plan, dem
             <Button onClick={() => void startRest(rest.spec.targetSeconds + 30, elapsedSeconds(rest, now))}>+30 s</Button>
             <Button onClick={() => { setRest(null); void stopTimer(); }}>Skip rest</Button>
           </div>
+          {rested ? (
+            // Rating what was just done, while resting (#119): it never touches the rest's timer.
+            <EffortRating key={rested.id} entry={rested} label={`How was ${nameOf(rested.exercise)}?`} body={body} run={run} log={log} onNewMark={onNewMark} />
+          ) : null}
         </div>
       ) : null}
 
@@ -329,19 +335,11 @@ export function SessionScreen({ suggestPanel, onSuggest, log, session, plan, dem
               <Button onClick={() => setModifying(false)}>Done</Button>
             </>
           ) : !hold ? <Button variant="ghost" onClick={() => setModifying(true)}>{current.modifiers.length ? "Change how you're doing it" : "Doing it differently? Add a modifier"}</Button> : null}
-          <span className="label">Effort</span>
-          <Segmented label="Effort" value={current.effort ?? ("" as Effort)} onChange={(e) => { setAsking(e === "hard" || e === "pain"); void run(() => log.setEffort(current.id, e)); }}
-            options={EFFORTS.map((id) => ({ id, label: EFFORT_LABEL[id] }))} />
-          {asking ? (
-            <BodyLinks title={current.effort === "pain" ? "What hurt?" : "Did it bother anything?"} body={body} links={current.links ?? []}
-              onChange={(links: BodyLink[]) => void run(() => log.setLinks(current.id, links))} onNewMark={onNewMark} onDone={() => setAsking(false)} />
-          ) : current.links?.length ? (
-            <>
-              <span className="label">Bothered</span>
-              <div className="chips">{current.links.map((l) => <Tag key={l.id} warn>{bodyLinkName(l, body)}</Tag>)}</div>
-              <Button variant="ghost" onClick={() => setAsking(true)}>Change what it bothered</Button>
-            </>
-          ) : null}
+          {/* While the rest card rates this exercise (#119), it's rated there only. In a flow (#120) there
+              will be no rest card between exercises, and a flow is rated at its end. */}
+          {rested?.id === current.id ? null : (
+            <EffortRating key={current.id} entry={current} label="Effort" body={body} run={run} log={log} onNewMark={onNewMark} />
+          )}
           {skipCurrent && !hold ? <Button variant="ghost" onClick={skipCurrent}>Skip this exercise</Button> : null}
           {hold ? null : removing ? (
             <div className="card">
@@ -446,6 +444,37 @@ function SetLine({ n, set, text, open, measure, units, onOpen, onSave, onDelete 
             <Button variant="stop" onClick={onDelete}>Delete set</Button>
           </div>
         </div>
+      ) : null}
+    </>
+  );
+}
+
+/**
+ * Effort once per exercise, and what it bothered when it was hard or painful (#99). On the exercise's
+ * card, and on the rest card for the exercise just done (#119). Keyed by the entry, so the prompt closes
+ * when the exercise changes.
+ */
+function EffortRating({ entry, label, body, run, log, onNewMark }: {
+  entry: Entry; label: string; body: Body;
+  run: (fn: () => Promise<void>) => Promise<void>;
+  log: SessionLog;
+  onNewMark: (f: NewMarkFields) => string;
+}) {
+  const [asking, setAsking] = useState(false);
+  return (
+    <>
+      <span className="label">{label}</span>
+      <Segmented label={label} value={entry.effort ?? ("" as Effort)} onChange={(e) => { setAsking(e === "hard" || e === "pain"); void run(() => log.setEffort(entry.id, e)); }}
+        options={EFFORTS.map((id) => ({ id, label: EFFORT_LABEL[id] }))} />
+      {asking ? (
+        <BodyLinks title={entry.effort === "pain" ? "What hurt?" : "Did it bother anything?"} body={body} links={entry.links ?? []}
+          onChange={(links: BodyLink[]) => void run(() => log.setLinks(entry.id, links))} onNewMark={onNewMark} onDone={() => setAsking(false)} />
+      ) : entry.links?.length ? (
+        <>
+          <span className="label">Bothered</span>
+          <div className="chips">{entry.links.map((l) => <Tag key={l.id} warn>{bodyLinkName(l, body)}</Tag>)}</div>
+          <Button variant="ghost" onClick={() => setAsking(true)}>Change what it bothered</Button>
+        </>
       ) : null}
     </>
   );
